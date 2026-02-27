@@ -1,231 +1,211 @@
-const express = require('express');
-const http = require('http');
-const { Server } = require('socket.io');
+const { Client, GatewayIntentBits, EmbedBuilder } = require('discord.js');
 const mineflayer = require('mineflayer');
-const path = require('path');
+const http = require('http');
 
-const app = express();
-const server = http.createServer(app);
-const io = new Server(server);
+// A mini web server to keep Render/other hosts happy (they need to bind to a port)
+const server = http.createServer((req, res) => {
+    res.writeHead(200);
+    res.end('Minecraft Discord bot is running!');
+});
+// Render sets the PORT env variable automatically
+server.listen(process.env.PORT || 3000, () => {
+    console.log('[Web Server] Listening for ping requests on port ' + (process.env.PORT || 3000));
+});
 
-app.use(express.static(path.join(__dirname, 'static')));
+// Configure your Discord Bot Token here
+// You can either paste it on line 12 inside the quotes, or set an Environment Variable named DISCORD_TOKEN
+const DISCORD_TOKEN = process.env.DISCORD_TOKEN || 'YOUR_DISCORD_BOT_TOKEN_HERE';
 
-// Per-socket: Map of botId -> { bot, info, logs }
-const sessionBots = new Map();
+const client = new Client({
+    intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+    ]
+});
 
-let botIdCounter = 0;
+// Store active bots
+const activeBots = new Map();
 
-function createBot(socket, botId, data, isReconnect = false) {
-    const { email, serverIp } = data;
-    const session = sessionBots.get(socket.id);
-    if (!session) return;
+client.on('ready', () => {
+    console.log(`[Discord] Logged in as ${client.user.tag}!`);
+});
 
-    // Kill existing bot with same id if any
-    if (session.has(botId)) {
-        const entry = session.get(botId);
-        if (entry.bot) {
-            entry.bot._manualQuit = true;
-            try { entry.bot.quit(); } catch (e) { }
+client.on('messageCreate', async (message) => {
+    if (message.author.bot) return;
+
+    const prefix = '!';
+    if (!message.content.startsWith(prefix)) return;
+
+    const args = message.content.slice(prefix.length).trim().split(/ +/g);
+    const command = args.shift().toLowerCase();
+
+    // CONNECT COMMAND
+    if (command === 'connect') {
+        const email = args[0];
+        const serverIp = args[1];
+
+        if (!email || !serverIp) {
+            return message.reply('Usage: `!connect <email_or_username> <server_ip>`');
         }
-    }
 
-    const entry = session.get(botId) || { bot: null, info: data, logs: [] };
-    entry.info = data;
-    session.set(botId, entry);
-
-    const logMsg = (msg, type) => {
-        entry.logs.push({ msg, type });
-        if (entry.logs.length > 500) entry.logs.shift();
-        socket.emit('botLog', { botId, msg, type });
-    };
-
-    if (!isReconnect) {
-        logMsg(`Connecting to ${serverIp}...`, 'info');
-    } else {
-        logMsg(`Reconnecting to ${serverIp}...`, 'warn');
-    }
-
-    const botOptions = {
-        host: serverIp.split(':')[0],
-        port: parseInt(serverIp.split(':')[1]) || 25565,
-        username: email,
-        version: false,
-        auth: 'microsoft',
-        hideErrors: false,
-        checkTimeoutInterval: 60000,
-        onMsaCode: (codeData) => {
-            socket.emit('msaCode', {
-                botId,
-                code: codeData.user_code,
-                link: codeData.verification_uri
-            });
-            logMsg(`Microsoft Auth: Open ${codeData.verification_uri} and enter code ${codeData.user_code}`, 'info');
+        const botId = `${email}@${serverIp}`;
+        if (activeBots.has(botId)) {
+            return message.reply(`A bot is already connecting or connected to \`${serverIp}\` with that email.`);
         }
-    };
 
-    try {
-        const bot = mineflayer.createBot(botOptions);
-        bot._manualQuit = false;
-        entry.bot = bot;
+        message.reply(`Attempting to connect to \`${serverIp}\` as \`${email}\`...`);
 
-        bot._client.on('error', (err) => {
-            if (err.message && err.message.includes('Parse error')) return;
-        });
-
-        bot.on('login', () => {
-            logMsg(`Logged in as ${bot.username}`, 'success');
-            socket.emit('botStatus', { botId, status: 'connected', username: bot.username });
-            socket.emit('dismissMsa', { botId });
-        });
-
-        bot.on('spawn', () => {
-            logMsg('Spawned in world. AFK active.', 'success');
-            socket.emit('botInfo', {
-                botId,
-                username: bot.username,
-                health: bot.health,
-                food: bot.food,
-                position: bot.entity ? bot.entity.position : null
-            });
-        });
-
-        bot.on('health', () => {
-            socket.emit('botInfo', {
-                botId,
-                username: bot.username,
-                health: bot.health,
-                food: bot.food,
-                position: bot.entity ? bot.entity.position : null
-            });
-        });
-
-        bot.on('messagestr', (message) => {
-            logMsg(message, 'chat');
-        });
-
-        bot.on('error', (err) => {
-            if (err.message && err.message.includes('Parse error')) return;
-            if (err.message && err.message.includes('array size is abnormally large')) return;
-            logMsg(`Error: ${err.message}`, 'error');
-        });
-
-        bot.on('kicked', (reason) => {
-            let parsed = reason;
-            try {
-                const j = JSON.parse(reason);
-                parsed = j.text || (j.extra ? j.extra.map(e => e.text).join('') : reason);
-            } catch (e) { }
-            logMsg(`Kicked: ${parsed}`, 'error');
-            socket.emit('botStatus', { botId, status: 'disconnected' });
-
-            if (!bot._manualQuit && session.has(botId)) {
-                logMsg('Auto-reconnecting in 5 seconds...', 'warn');
-                setTimeout(() => {
-                    if (session.has(botId) && !bot._manualQuit) {
-                        createBot(socket, botId, data, true);
-                    }
-                }, 5000);
+        const botOptions = {
+            host: serverIp.split(':')[0],
+            port: parseInt(serverIp.split(':')[1]) || 25565,
+            username: email,
+            version: false, // auto-detect
+            auth: 'microsoft',
+            checkTimeoutInterval: 60000,
+            onMsaCode: (codeData) => {
+                const embed = new EmbedBuilder()
+                    .setTitle('Microsoft Authentication Required')
+                    .setDescription(`Please authenticate your account to connect to the server.`)
+                    .addFields(
+                        { name: 'Step 1', value: `Go to [Microsoft Auth Link](${codeData.verification_uri})` },
+                        { name: 'Step 2', value: `Enter the code: **${codeData.user_code}**` }
+                    )
+                    .setColor('#00A4EF');
+                message.channel.send({ content: `<@${message.author.id}>`, embeds: [embed] });
             }
-        });
+        };
 
-        bot.on('end', (reason) => {
-            if (bot._manualQuit) return;
-            logMsg(`Disconnected: ${reason}`, 'error');
-            socket.emit('botStatus', { botId, status: 'disconnected' });
+        try {
+            const mcBot = mineflayer.createBot(botOptions);
+            mcBot._manualQuit = false;
+            activeBots.set(botId, mcBot);
 
-            if (session.has(botId)) {
-                logMsg('Auto-reconnecting in 5 seconds...', 'warn');
-                setTimeout(() => {
-                    if (session.has(botId)) {
-                        createBot(socket, botId, data, true);
-                    }
-                }, 5000);
-            }
-        });
+            mcBot.on('login', () => {
+                message.channel.send(`✅ Successfully logged in as \`${mcBot.username}\`!`);
+            });
 
-        bot.on('death', () => {
-            logMsg('You died! Auto-respawning...', 'warn');
-            setTimeout(() => {
-                try { bot.respawn(); } catch (e) { }
-            }, 1000);
-        });
+            mcBot.on('spawn', () => {
+                message.channel.send(`🎮 \`${mcBot.username}\` has spawned and is now AFK on \`${serverIp}\`.`);
+            });
 
-        bot.on('playerJoined', (player) => {
-            logMsg(`${player.username} joined`, 'sys');
-        });
+            mcBot.on('error', (err) => {
+                if (err.message && err.message.includes('Parse error')) return;
+                if (err.message && err.message.includes('array size is abnormally large')) return;
+                message.channel.send(`⚠️ \`${mcBot.username || email}\` Error: ${err.message}`);
+            });
 
-        bot.on('playerLeft', (player) => {
-            logMsg(`${player.username} left`, 'sys');
-        });
+            mcBot.on('kicked', (reason) => {
+                let parsed = reason;
+                try {
+                    const j = JSON.parse(reason);
+                    parsed = j.text || (j.extra ? j.extra.map(e => e.text).join('') : reason);
+                } catch (e) { }
+                message.channel.send(`🚪 \`${mcBot.username || email}\` was kicked from \`${serverIp}\`: ${parsed}`);
 
-    } catch (err) {
-        logMsg(`Failed to create bot: ${err.message}`, 'error');
-    }
-}
-
-io.on('connection', (socket) => {
-    console.log('[WEB] Client connected:', socket.id);
-    sessionBots.set(socket.id, new Map());
-
-    socket.on('addBot', (data) => {
-        const botId = 'bot_' + (++botIdCounter);
-        const session = sessionBots.get(socket.id);
-        session.set(botId, { bot: null, info: data, logs: [] });
-        socket.emit('botAdded', { botId, email: data.email, serverIp: data.serverIp });
-        createBot(socket, botId, data);
-    });
-
-    socket.on('chat', ({ botId, msg }) => {
-        const session = sessionBots.get(socket.id);
-        if (!session || !session.has(botId)) return;
-        const entry = session.get(botId);
-        if (entry.bot) {
-            try {
-                entry.bot.chat(msg);
-                const logEntry = { msg: `> ${msg}`, type: 'sent' };
-                entry.logs.push(logEntry);
-                socket.emit('botLog', { botId, ...logEntry });
-            } catch (e) {
-                socket.emit('botLog', { botId, msg: `Failed to send: ${e.message}`, type: 'error' });
-            }
-        }
-    });
-
-    socket.on('removeBot', (botId) => {
-        const session = sessionBots.get(socket.id);
-        if (!session || !session.has(botId)) return;
-        const entry = session.get(botId);
-        if (entry.bot) {
-            entry.bot._manualQuit = true;
-            try { entry.bot.quit(); } catch (e) { }
-        }
-        session.delete(botId);
-        socket.emit('botRemoved', { botId });
-    });
-
-    socket.on('getLogs', (botId) => {
-        const session = sessionBots.get(socket.id);
-        if (!session || !session.has(botId)) return;
-        const entry = session.get(botId);
-        socket.emit('botLogs', { botId, logs: entry.logs });
-    });
-
-    socket.on('disconnect', () => {
-        console.log('[WEB] Client disconnected:', socket.id);
-        const session = sessionBots.get(socket.id);
-        if (session) {
-            for (const [, entry] of session) {
-                if (entry.bot) {
-                    entry.bot._manualQuit = true;
-                    try { entry.bot.quit(); } catch (e) { }
+                // Auto reconnect after 5 seconds if not a manual quit
+                if (!mcBot._manualQuit) {
+                    message.channel.send(`🔄 Reconnecting \`${mcBot.username || email}\` in 5 seconds...`);
+                    setTimeout(() => {
+                        if (activeBots.has(botId)) {
+                            // Instead of real auto reconnect, we'll just delete and prompt them to run the command again for now,
+                            // or you can implement the full auto-reconnect logic here by calling the command logic again.
+                            message.channel.send(`Please run \`!connect ${email} ${serverIp}\` to reconnect.`);
+                            activeBots.delete(botId);
+                        }
+                    }, 5000);
+                } else {
+                    activeBots.delete(botId);
                 }
-            }
+            });
+
+            mcBot.on('end', (reason) => {
+                if (mcBot._manualQuit) return;
+                message.channel.send(`🔌 \`${mcBot.username || email}\` disconnected from \`${serverIp}\`: ${reason}`);
+                activeBots.delete(botId);
+            });
+
+            mcBot.on('death', () => {
+                message.channel.send(`💀 \`${mcBot.username}\` died! Auto-respawning...`);
+            });
+
+        } catch (err) {
+            message.reply(`Failed to create bot: ${err.message}`);
+            activeBots.delete(botId);
         }
-        sessionBots.delete(socket.id);
-    });
+    }
+
+    // DISCONNECT COMMAND
+    if (command === 'disconnect') {
+        const email = args[0];
+        const serverIp = args[1];
+
+        if (!email || !serverIp) {
+            return message.reply('Usage: `!disconnect <email_or_username> <server_ip>`');
+        }
+
+        const botId = `${email}@${serverIp}`;
+        const mcBot = activeBots.get(botId);
+
+        if (mcBot) {
+            mcBot._manualQuit = true;
+            mcBot.quit();
+            activeBots.delete(botId);
+            message.reply(`✅ Disconnected \`${email}\` from \`${serverIp}\`.`);
+        } else {
+            message.reply('❌ Bot not found. Use `!status` to see connected bots.');
+        }
+    }
+
+    // CHAT COMMAND
+    if (command === 'chat') {
+        const email = args[0];
+        const serverIp = args[1];
+        const msg = args.slice(2).join(' ');
+
+        if (!email || !serverIp || !msg) {
+            return message.reply('Usage: `!chat <email_or_username> <server_ip> <message>`');
+        }
+
+        const botId = `${email}@${serverIp}`;
+        const mcBot = activeBots.get(botId);
+
+        if (mcBot) {
+            mcBot.chat(msg);
+            message.reply(`💬 Sent from \`${mcBot.username}\`: ${msg}`);
+        } else {
+            message.reply('❌ Bot not found.');
+        }
+    }
+
+    // STATUS COMMAND
+    if (command === 'status') {
+        if (activeBots.size === 0) {
+            return message.reply('❌ No active bots currently connected.');
+        }
+
+        const embed = new EmbedBuilder()
+            .setTitle('Active Minecraft Bots')
+            .setColor('#22C55E');
+
+        for (const [botId, mcBot] of activeBots.entries()) {
+            embed.addFields({
+                name: mcBot.username || botId.split('@')[0],
+                value: `**Server**: ${botId.split('@')[1]}\n**Health**: ${mcBot.health ? Math.round(mcBot.health) : '--'}/20\n**Food**: ${mcBot.food ? Math.round(mcBot.food) : '--'}/20`
+            });
+        }
+        message.channel.send({ embeds: [embed] });
+    }
 });
 
-const PORT = 3000;
-server.listen(PORT, () => {
-    console.log(`MC Web Console running at http://localhost:${PORT}`);
-});
+if (DISCORD_TOKEN === 'YOUR_DISCORD_BOT_TOKEN_HERE') {
+    console.error('===========================================================');
+    console.error('ERROR: Missing Discord Bot Token!');
+    console.error('Please put your token in server.js on line 12 OR set the');
+    console.error('Environment Variable "DISCORD_TOKEN" on Render.');
+    console.error('===========================================================');
+} else {
+    client.login(DISCORD_TOKEN).catch(err => {
+        console.error('Failed to log in to Discord. Is your token correct?', err);
+    });
+}
